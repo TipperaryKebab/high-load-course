@@ -39,7 +39,7 @@ class PaymentExternalSystemAdapterImpl(
 
         const val MAX_ATTEMPTS = 6
         private const val CALIBRATION_CALLS = 64
-        private const val TIMEOUT_QUANTILE = 0.85
+        private const val TIMEOUT_QUANTILE = 0.95
         private const val RESPONSE_GRACE_MILLIS = 300L
     }
 
@@ -213,7 +213,7 @@ class PaymentExternalSystemAdapterImpl(
     private fun callTimer(outcome: String) = callTimers.computeIfAbsent(outcome) {
         Timer.builder("shop.payment.provider.call")
             .tag("service", serviceName).tag("account", accountName).tag("outcome", it)
-            .publishPercentiles(0.5, TIMEOUT_QUANTILE, 0.99)
+            .publishPercentiles(0.5, 0.85, TIMEOUT_QUANTILE, 0.99)
             .register(meterRegistry)
     }
 

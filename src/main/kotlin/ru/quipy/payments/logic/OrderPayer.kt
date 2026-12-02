@@ -45,7 +45,7 @@ class OrderPayer(
         minOf(it.rateLimitPerSec.toDouble(), it.parallelRequests * 1000.0 / it.averageProcessingTime.toMillis().coerceAtLeast(1))
     }
     private val workers = ceil(processingRate * 2 * averageProcessingMillis / 1000).toInt()
-        .coerceIn(1, accounts.minOf { it.parallelRequests })
+        .coerceAtLeast(1)
     val retryAfterMillis = ceil(1000 / processingRate).toLong()
     private val queueCapacity = 8_000
     private val admissionLimiter = LeakingBucketRateLimiter(

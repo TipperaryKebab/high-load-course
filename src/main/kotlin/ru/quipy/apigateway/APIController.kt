@@ -9,6 +9,7 @@ import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.*
+import ru.quipy.common.utils.newUuid
 import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.logic.OrderPayer
 import java.util.*
@@ -32,7 +33,7 @@ class APIController(
 
     @PostMapping("/users")
     fun createUser(@RequestBody req: CreateUserRequest): User {
-        return User(UUID.randomUUID(), req.name)
+        return User(newUuid(), req.name)
     }
 
     data class CreateUserRequest(val name: String, val password: String)
@@ -42,7 +43,7 @@ class APIController(
     @PostMapping("/orders")
     fun createOrder(@RequestParam userId: UUID, @RequestParam price: Int): Order {
         val order = Order(
-            UUID.randomUUID(),
+            newUuid(),
             userId,
             System.currentTimeMillis(),
             OrderStatus.COLLECTING,
@@ -67,9 +68,9 @@ class APIController(
 
     @PostMapping("/orders/{orderId}/payment")
     fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): ResponseEntity<PaymentSubmissionDto> {
-        val paymentId = UUID.randomUUID()
+        val paymentId = newUuid()
         val order = orderRepository.findById(orderId) ?: throw IllegalArgumentException("No such order $orderId")
-        val createdAt = orderPayer.processPayment(orderId, order.price, paymentId, deadline)
+        val createdAt = orderPayer.processPayment(order, paymentId, deadline)
         if (createdAt == null) {
             throttledPayments.increment()
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)

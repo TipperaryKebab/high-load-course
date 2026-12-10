@@ -1,6 +1,7 @@
 package ru.quipy.payments.api
 
 import ru.quipy.core.annotations.DomainEvent
+import ru.quipy.common.utils.newUuid
 import ru.quipy.domain.Event
 import java.time.Duration
 import java.util.*
@@ -16,6 +17,7 @@ class PaymentCreatedEvent(
     val amount: Int,
     createdAt: Long = System.currentTimeMillis(),
 ) : Event<PaymentAggregate>(
+    id = newUuid(),
     name = PAYMENT_CREATED_EVENT,
     createdAt = createdAt,
 )
@@ -30,6 +32,7 @@ class PaymentSubmittedEvent(
     val spentInQueueDuration: Duration,
     createdAt: Long = System.currentTimeMillis(),
 ) : Event<PaymentAggregate>(
+    id = newUuid(),
     name = PAYMENT_SUBMITTED_EVENT,
     createdAt = createdAt,
 )
@@ -47,6 +50,7 @@ class PaymentProcessedEvent(
     val spentInQueueDuration: Duration,
     createdAt: Long = System.currentTimeMillis(),
 ) : Event<PaymentAggregate>(
+    id = newUuid(),
     name = PAYMENT_PROCESSED_EVENT,
     createdAt = createdAt,
 )

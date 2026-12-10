@@ -7,15 +7,21 @@ import io.micrometer.core.instrument.MeterRegistry
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import reactor.netty.http.HttpProtocol
+import reactor.netty.http.client.Http2AllocationStrategy
+import reactor.netty.http.client.HttpClient as NettyHttpClient
+import reactor.netty.resources.ConnectionProvider
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
-import ru.quipy.payments.logic.*
+import ru.quipy.payments.logic.PaymentAccountProperties
+import ru.quipy.payments.logic.PaymentAggregateState
+import ru.quipy.payments.logic.PaymentExternalSystemAdapter
+import ru.quipy.payments.logic.PaymentExternalSystemAdapterImpl
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.util.*
-
+import java.util.UUID
 
 @Configuration
 class PaymentAccountsConfig {
@@ -36,17 +42,48 @@ class PaymentAccountsConfig {
     @Value("#{'\${payment.accounts}'.split(',')}")
     lateinit var allowedAccounts: List<String>
 
+    @Value("\${payment.provider.protocol:h2c}")
+    private lateinit var providerProtocol: String
+
+    @Value("\${payment.provider.max-connections:20000}")
+    private var maxConnections: Int = 0
+
+    private val protocol: HttpProtocol
+        get() = when (providerProtocol.lowercase()) {
+            "h2c" -> HttpProtocol.H2C
+            "http11" -> HttpProtocol.HTTP11
+            else -> error("payment.provider.protocol must be h2c or http11")
+        }
+
+    @Bean(destroyMethod = "dispose")
+    fun paymentConnectionProvider(): ConnectionProvider {
+        val builder = ConnectionProvider.builder("payments-$serviceName").metrics(true)
+        if (protocol == HttpProtocol.H2C) {
+            val allocation = Http2AllocationStrategy.builder()
+                .minConnections(1)
+                .maxConnections(maxConnections)
+                .maxConcurrentStreams(128)
+                .build()
+            builder.allocationStrategy(allocation)
+        } else {
+            builder.maxConnections(maxConnections)
+        }
+        return builder.build()
+    }
+
     @Bean
     fun accountAdapters(
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
+        paymentConnectionProvider: ConnectionProvider,
     ): List<PaymentExternalSystemAdapter> {
         val request = HttpRequest.newBuilder()
-            .uri(URI("http://${paymentProviderHostPort}/external/accounts?serviceName=$serviceName&token=$token"))
+            .uri(URI("http://$paymentProviderHostPort/external/accounts?serviceName=$serviceName&token=$token"))
             .GET()
             .build()
 
         val resp = javaClient.send(request, HttpResponse.BodyHandlers.ofString())
+        val client = NettyHttpClient.create(paymentConnectionProvider).protocol(protocol).disableRetry(true)
 
         println("\nPayment accounts list:")
         return mapper.readValue<List<PaymentAccountProperties>>(
@@ -62,7 +99,8 @@ class PaymentAccountsConfig {
                     paymentService,
                     paymentProviderHostPort,
                     token,
-                    meterRegistry
+                    meterRegistry,
+                    client,
                 )
             }
     }

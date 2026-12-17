@@ -1,107 +1,87 @@
 package ru.quipy.payments.logic
 
+import io.micrometer.core.instrument.Gauge
 import io.micrometer.core.instrument.MeterRegistry
-import io.micrometer.core.instrument.Tags
-import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
+import io.micrometer.core.instrument.Timer
 import jakarta.annotation.PreDestroy
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
+import java.time.Duration
+import java.util.UUID
+import kotlin.math.ceil
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
+import ru.quipy.apigateway.APIController.Order
 import ru.quipy.apigateway.APIController.OrderStatus
-import ru.quipy.common.utils.LeakingBucketRateLimiter
-import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.EventSourcingService
 import ru.quipy.orders.repository.OrderRepository
-import ru.quipy.payments.api.PaymentAggregate
-import java.time.Duration
-import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import kotlin.math.ceil
 
 @Service
 class OrderPayer(
-    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val journal: PaymentJournal,
     private val paymentService: PaymentService,
     private val orderRepository: OrderRepository,
     paymentAccounts: List<PaymentExternalSystemAdapter>,
     meterRegistry: MeterRegistry,
     @Value("\${payment.service-name}") serviceName: String,
+    @Value("\${payment.receipt-grace:0ms}") private val receiptGrace: Duration = Duration.ZERO,
 ) {
-
-    companion object {
-        val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
+    private val accounts = paymentAccounts.map { it.properties }.also {
+        require(it.isNotEmpty())
+        require(it.all { account -> account.rateLimitPerSec > 0 && account.parallelRequests > 0 })
     }
+    private val providerBudget = 2 * accounts.maxOf { it.averageProcessingTime.toMillis() } + RESULT_RESERVE_MILLIS
+    private val rateLimit = accounts.minOf { it.rateLimitPerSec }
+    private val maxPending = accounts.minOf { it.parallelRequests } + rateLimit * (1 + receiptGrace.seconds.toInt())
+    private val pending = Semaphore(maxPending)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val creation = Timer.builder("shop.payment.creation").tag("service", serviceName).register(meterRegistry)
 
-    private val accounts = paymentAccounts.map { it.properties }.also { accounts ->
-        require(accounts.isNotEmpty())
-        require(accounts.all { it.rateLimitPerSec > 0 && it.parallelRequests > 0 })
-    }
-    private val averageProcessingMillis = accounts.sumOf { it.averageProcessingTime.toMillis().coerceAtLeast(1) }
-    private val processingRate = accounts.minOf {
-        minOf(it.rateLimitPerSec.toDouble(), it.parallelRequests * 1000.0 / it.averageProcessingTime.toMillis().coerceAtLeast(1))
-    }
-    private val workers = ceil(processingRate * 2 * averageProcessingMillis / 1000).toInt()
-        .coerceAtLeast(1)
-    val retryAfterMillis = ceil(1000 / processingRate).toLong()
-    private val queueCapacity = 8_000
-    private val admissionLimiter = LeakingBucketRateLimiter(
-        1, Duration.ofNanos(ceil(1_000_000_000 / processingRate).toLong()), queueCapacity
-    )
-
-    private val paymentExecutor = ThreadPoolExecutor(
-        workers,
-        workers,
-        0L,
-        TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(queueCapacity),
-        NamedThreadFactory("payment-submission-executor"),
-        ThreadPoolExecutor.AbortPolicy()
-    )
+    val retryAfterMillis = ceil(1_000.0 / rateLimit).toLong()
 
     init {
-        ExecutorServiceMetrics(paymentExecutor, "payment-submission-executor", Tags.of("service", serviceName))
-            .bindTo(meterRegistry)
+        Gauge.builder("shop.payment.pending", pending) { (maxPending - it.availablePermits).toDouble() }
+            .tag("service", serviceName)
+            .register(meterRegistry)
     }
 
-    @Synchronized
-    fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long? {
-        val createdAt = System.currentTimeMillis()
-        val maxWait = Duration.ofMillis(deadline - createdAt - 2 * averageProcessingMillis)
-        val pending = paymentExecutor.taskCount - paymentExecutor.completedTaskCount
-        if (pending * 1000.0 / processingRate >= maxWait.toMillis()) return null
-        if (!admissionLimiter.tick(maxWait)) return null
+    suspend fun processPayment(order: Order, paymentId: UUID, deadline: Long, receipt: Deferred<Boolean>): Long? {
+        val acceptedAt = now()
+        if (deadline <= acceptedAt + RESULT_RESERVE_MILLIS || !pending.tryAcquire()) return null
 
+        val payment = Payment(paymentId, order.price, acceptedAt, deadline, journal)
+        var job: Job? = null
         try {
-            paymentExecutor.execute {
-                val order = orderRepository.findById(orderId) ?: throw IllegalArgumentException("No such order $orderId")
-                orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
-                }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                if (now() >= deadline) {
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), reason = "Payment deadline expired in queue.")
-                    }
-                    return@execute
-                }
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+            val sample = Timer.start()
+            payment.create(order.id)
+            sample.stop(creation)
+            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+            job = scope.launch {
+                val delivered = withTimeoutOrNull(deadline - now()) { receipt.await() } == true
+                if (!delivered) return@launch payment.finish(UUID.randomUUID(), false, "not_sent")
+                delay(receiptWaitMillis(receiptGrace.toMillis(), deadline - now(), providerBudget))
+                paymentService.submitPaymentRequest(payment)
             }
-        } catch (_: RejectedExecutionException) {
-            return null
+            return acceptedAt
+        } finally {
+            job?.invokeOnCompletion { pending.release() } ?: pending.release()
         }
-        return createdAt
     }
 
     @PreDestroy
-    fun shutdown() = paymentExecutor.shutdown()
+    fun shutdown() {
+        runBlocking { scope.coroutineContext.job.cancelAndJoin() }
+    }
 }
+
+internal fun receiptWaitMillis(grace: Long, remaining: Long, providerBudget: Long): Long =
+    minOf(grace, remaining - providerBudget).coerceAtLeast(0)

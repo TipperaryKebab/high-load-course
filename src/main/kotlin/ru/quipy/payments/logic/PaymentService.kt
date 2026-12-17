@@ -1,13 +1,12 @@
 package ru.quipy.payments.logic
 
 import java.time.Duration
-import java.util.*
 
 interface PaymentService {
     /**
      * Submit payment request to some external service.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun submitPaymentRequest(payment: Payment)
 }
 
 /**
@@ -19,7 +18,7 @@ interface PaymentService {
 interface PaymentExternalSystemAdapter {
     val properties: PaymentAccountProperties
 
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    suspend fun performPaymentAsync(payment: Payment)
 
     fun name(): String
 
